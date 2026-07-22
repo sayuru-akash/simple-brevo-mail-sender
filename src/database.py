@@ -1,19 +1,30 @@
-"""SQLite persistence layer for emails, templates, and settings."""
+"""SQLite persistence layer for emails, templates, attachments, and settings."""
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator, Optional
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "mail.db"
 
+# --- Configuration constants ---
+SEND_DELAY_SECONDS = 300  # 5-minute undo / recall window
+MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024        # 10 MB per file
+MAX_TOTAL_ATTACHMENT_SIZE = 20 * 1024 * 1024  # 20 MB total across all files
+
 
 def _now() -> str:
     """UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _now_plus(seconds: int) -> str:
+    """UTC timestamp ``seconds`` from now, ISO-8601."""
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
 
 
 # --------------------------------------------------------------------------- #
@@ -36,6 +47,18 @@ class EmailRecord:
     error_message: str
     created_at: str
     sent_at: str
+    send_after: str
+    attachment_names: str
+
+
+@dataclass
+class Attachment:
+    id: int
+    email_id: int
+    filename: str
+    content_type: str
+    size: int
+    content: bytes
 
 
 @dataclass
@@ -59,7 +82,7 @@ class Database:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
@@ -96,10 +119,24 @@ class Database:
                     provider_message_id TEXT,
                     error_message      TEXT,
                     created_at         TEXT NOT NULL,
-                    sent_at            TEXT
+                    sent_at            TEXT,
+                    send_after         TEXT,
+                    attachment_names   TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_emails_created ON emails (created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_emails_status  ON emails (status);
+
+                CREATE TABLE IF NOT EXISTS attachments (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email_id     INTEGER NOT NULL REFERENCES emails(id) ON DELETE CASCADE,
+                    filename     TEXT NOT NULL,
+                    content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                    size         INTEGER NOT NULL,
+                    content      BLOB NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_attachments_email ON attachments (email_id);
 
                 CREATE TABLE IF NOT EXISTS templates (
                     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -112,6 +149,12 @@ class Database:
                 );
                 """
             )
+            # --- Migrations for pre-existing databases ---
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(emails)").fetchall()}
+            if "send_after" not in cols:
+                conn.execute("ALTER TABLE emails ADD COLUMN send_after TEXT")
+            if "attachment_names" not in cols:
+                conn.execute("ALTER TABLE emails ADD COLUMN attachment_names TEXT")
 
     # ------------------------------------------------------------------ #
     # Settings (key/value store)
@@ -149,6 +192,8 @@ class Database:
         body: str = "",
         content_type: str = "text/plain",
         status: str = "draft",
+        send_after: Optional[str] = None,
+        attachment_names: str = "",
     ) -> int:
         created = _now()
         with self._connect() as conn:
@@ -157,8 +202,8 @@ class Database:
                 INSERT INTO emails (
                     sender_name, sender_email, to_recipients, cc_recipients,
                     bcc_recipients, reply_to, subject, body, content_type,
-                    status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, created_at, send_after, attachment_names
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sender_name,
@@ -172,6 +217,8 @@ class Database:
                     content_type,
                     status,
                     created,
+                    send_after,
+                    attachment_names,
                 ),
             )
             return int(cur.lastrowid)
@@ -211,7 +258,55 @@ class Database:
 
     def delete_email(self, email_id: int) -> None:
         with self._connect() as conn:
+            # Manual cascade (in case FK pragma wasn't active on old rows)
+            conn.execute("DELETE FROM attachments WHERE email_id = ?", (email_id,))
             conn.execute("DELETE FROM emails WHERE id = ?", (email_id,))
+
+    # -- Delayed-send helpers ----------------------------------------- #
+
+    def get_due_emails(self) -> list[EmailRecord]:
+        """Return all ``pending`` emails whose ``send_after`` has passed."""
+        now = _now()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM emails WHERE status = 'pending' AND send_after <= ? ORDER BY send_after",
+                (now,),
+            ).fetchall()
+        return [self._row_to_email(r) for r in rows]
+
+    def claim_email(self, email_id: int) -> bool:
+        """Atomically transition an email from ``pending`` to ``sending``.
+
+        Returns True if this caller won the claim (safe to send),
+        False if another thread already claimed or recalled it.
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE emails SET status = 'sending' WHERE id = ? AND status = 'pending'",
+                (email_id,),
+            )
+            return cur.rowcount > 0
+
+    def recall_email(self, email_id: int) -> bool:
+        """Recall (cancel) a ``pending`` email before it is dispatched.
+
+        Returns True on success, False if the email is no longer recallable
+        (already sending, sent, or recalled).
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE emails SET status = 'recalled' WHERE id = ? AND status = 'pending'",
+                (email_id,),
+            )
+            return cur.rowcount > 0
+
+    def list_pending_emails(self) -> list[EmailRecord]:
+        """Return all emails in ``pending`` status (within the undo window)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM emails WHERE status = 'pending' ORDER BY send_after"
+            ).fetchall()
+        return [self._row_to_email(r) for r in rows]
 
     @staticmethod
     def _row_to_email(row: sqlite3.Row) -> EmailRecord:
@@ -231,6 +326,43 @@ class Database:
             error_message=row["error_message"] or "",
             created_at=row["created_at"],
             sent_at=row["sent_at"] or "",
+            send_after=row["send_after"] or "",
+            attachment_names=row["attachment_names"] or "",
+        )
+
+    # ------------------------------------------------------------------ #
+    # Attachments
+    # ------------------------------------------------------------------ #
+    def add_attachment(
+        self, email_id: int, filename: str, content_type: str, size: int, content: bytes
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO attachments (email_id, filename, content_type, size, content)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (email_id, filename, content_type or "application/octet-stream", size, content),
+            )
+            return int(cur.lastrowid)
+
+    def get_attachments(self, email_id: int, include_content: bool = True) -> list[Attachment]:
+        cols = "*" if include_content else "id, email_id, filename, content_type, size, '' AS content"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {cols} FROM attachments WHERE email_id = ? ORDER BY id", (email_id,)
+            ).fetchall()
+        return [self._row_to_attachment(r) for r in rows]
+
+    @staticmethod
+    def _row_to_attachment(row: sqlite3.Row) -> Attachment:
+        return Attachment(
+            id=row["id"],
+            email_id=row["email_id"],
+            filename=row["filename"],
+            content_type=row["content_type"],
+            size=row["size"],
+            content=row["content"] if isinstance(row["content"], bytes) else b"",
         )
 
     # ------------------------------------------------------------------ #

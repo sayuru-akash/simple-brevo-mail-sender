@@ -21,8 +21,15 @@ Built with **Python** + **Streamlit**. Runs entirely on your machine.
 
 - **Compose & send** — To / CC / BCC / Reply-To, subject, and a message body in
   **plain text** or **HTML**, with a live in-app preview before sending.
-- **Local history** — every send (success **and** failure) is logged to a local
-  SQLite database, viewable, searchable and deletable from the **Sent Mail** page.
+- **File attachments** — upload one or more files (up to 10 MB each, 20 MB total).
+  Attachments are stored locally and sent with the email via the Brevo API.
+  Download them anytime from the **Sent Mail** history.
+- **Undo Send (5-minute recall)** — when you click Send, the email enters a
+  **pending** state with a 5-minute countdown. You can **recall** (cancel) it
+  from Compose or Sent Mail before the timer expires. Once the window closes, a
+  background thread dispatches the email automatically.
+- **Local history** — every send (success, failure, and recall) is logged to a
+  local SQLite database, viewable and deletable from the **Sent Mail** page.
 - **Reusable templates** — save any message as a template and load it back into
   the composer in one click.
 - **Built-in settings** — configure your Brevo API key and sender identity inside
@@ -38,7 +45,7 @@ Built with **Python** + **Streamlit**. Runs entirely on your machine.
 
 | Compose | Sent Mail | Templates | Settings |
 |---------|-----------|-----------|----------|
-| Write, preview and send | Full local history with status | Save & reuse messages | API key + sender config |
+| Write, preview, attach, send | History with status + recall | Save & reuse messages | API key + sender config |
 
 The sidebar always shows your current configuration status so you know at a
 glance whether you're ready to send.
@@ -97,17 +104,21 @@ Your browser opens at **http://localhost:8501**.
        │ read / write
        ▼
  ┌────────────┐
- │  SQLite    │  emails · templates · settings (incl. API key)
+ │  SQLite    │  emails · attachments · templates · settings (incl. API key)
  │  (local)   │
  └────────────┘
 ```
 
-1. You compose a message in the UI.
-2. The app writes a `queued` record to the local SQLite database.
-3. It calls `POST https://api.brevo.com/v3/smtp/email` with your key.
-4. On success the record is marked `sent` (and the provider message ID stored);
-   on failure it is marked `failed` with the error message — so **nothing is ever
-   lost silently**.
+1. You compose a message, optionally attach files, and click **Send**.
+2. The app saves the email as `pending` with a `send_after` timestamp
+   (now + 5 minutes). Attachments are stored as BLOBs in SQLite.
+3. A background scheduler thread watches for `pending` emails whose timer
+   has expired, then dispatches them via `POST /v3/smtp/email`.
+4. You can **recall** any pending email before the timer fires — it is
+   cancelled locally and never sent.
+5. On success the record is marked `sent` (with the provider message ID);
+   on failure it is marked `failed` with the error — **nothing is ever lost
+   silently**.
 
 ---
 
@@ -121,8 +132,9 @@ simple-brevo-mail-sender/
 ├── .gitignore
 └── src/
     ├── __init__.py
-    ├── brevo_client.py    # Brevo transactional email REST client + validation
-    ├── database.py        # SQLite layer: emails, templates, settings
+    ├── brevo_client.py    # Brevo transactional email REST client + attachments
+    ├── database.py        # SQLite layer: emails, attachments, templates, settings
+    ├── scheduler.py       # Background delayed-send dispatcher (undo window)
     └── settings.py        # Typed settings snapshot & client builder
 ```
 

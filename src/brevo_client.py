@@ -1,6 +1,7 @@
 """Brevo (formerly Sendinblue) Transactional Email API client."""
 from __future__ import annotations
 
+import base64
 import re
 from dataclasses import dataclass
 from typing import Optional
@@ -38,6 +39,14 @@ class SendResult:
 
 class BrevoError(Exception):
     """Raised when the Brevo API rejects a request."""
+
+
+@dataclass
+class AttachmentData:
+    """Lightweight carrier for an attachment passed to :meth:`BrevoClient.send`."""
+
+    filename: str
+    content: bytes
 
 
 class BrevoClient:
@@ -92,6 +101,7 @@ class BrevoClient:
         cc: Optional[list[str]] = None,
         bcc: Optional[list[str]] = None,
         reply_to: Optional[str] = None,
+        attachments: Optional[list[AttachmentData]] = None,
     ) -> SendResult:
         """Send a transactional email through Brevo.
 
@@ -122,6 +132,16 @@ class BrevoClient:
                 payload["htmlContent"] = body
             else:
                 payload["textContent"] = body
+
+            if attachments:
+                payload["attachment"] = [
+                    {
+                        "name": a.filename,
+                        "content": base64.b64encode(a.content).decode("ascii"),
+                    }
+                    for a in attachments
+                    if a.content  # skip empty files
+                ]
 
             resp = requests.post(
                 BREVO_SEND_URL, json=payload, headers=self._headers(), timeout=self.timeout
