@@ -128,10 +128,6 @@ class Database:
                     batch_id           TEXT
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_emails_created ON emails (created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_emails_status  ON emails (status);
-                CREATE INDEX IF NOT EXISTS idx_emails_batch   ON emails (batch_id);
-
                 CREATE TABLE IF NOT EXISTS attachments (
                     id           INTEGER PRIMARY KEY AUTOINCREMENT,
                     email_id     INTEGER NOT NULL REFERENCES emails(id) ON DELETE CASCADE,
@@ -140,8 +136,6 @@ class Database:
                     size         INTEGER NOT NULL,
                     content      BLOB NOT NULL
                 );
-
-                CREATE INDEX IF NOT EXISTS idx_attachments_email ON attachments (email_id);
 
                 CREATE TABLE IF NOT EXISTS templates (
                     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -162,6 +156,16 @@ class Database:
                 conn.execute("ALTER TABLE emails ADD COLUMN attachment_names TEXT")
             if "batch_id" not in cols:
                 conn.execute("ALTER TABLE emails ADD COLUMN batch_id TEXT")
+
+            # --- Indexes (run after migrations to ensure columns exist) ---
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_emails_created ON emails (created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_emails_status  ON emails (status);
+                CREATE INDEX IF NOT EXISTS idx_emails_batch   ON emails (batch_id);
+                CREATE INDEX IF NOT EXISTS idx_attachments_email ON attachments (email_id);
+                """
+            )
 
     # ------------------------------------------------------------------ #
     # Settings (key/value store)
