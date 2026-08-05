@@ -15,6 +15,8 @@ DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "mail.db"
 SEND_DELAY_SECONDS = 300  # 5-minute undo / recall window
 MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024        # 10 MB per file
 MAX_TOTAL_ATTACHMENT_SIZE = 20 * 1024 * 1024  # 20 MB total across all files
+MAX_CSV_FILE_SIZE = 5 * 1024 * 1024           # 5 MB
+MAX_BULK_RECIPIENTS = 5000                     # per batch
 
 
 def _now() -> str:
@@ -49,6 +51,7 @@ class EmailRecord:
     sent_at: str
     send_after: str
     attachment_names: str
+    batch_id: str
 
 
 @dataclass
@@ -121,11 +124,13 @@ class Database:
                     created_at         TEXT NOT NULL,
                     sent_at            TEXT,
                     send_after         TEXT,
-                    attachment_names   TEXT
+                    attachment_names   TEXT,
+                    batch_id           TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_emails_created ON emails (created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_emails_status  ON emails (status);
+                CREATE INDEX IF NOT EXISTS idx_emails_batch   ON emails (batch_id);
 
                 CREATE TABLE IF NOT EXISTS attachments (
                     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -155,6 +160,8 @@ class Database:
                 conn.execute("ALTER TABLE emails ADD COLUMN send_after TEXT")
             if "attachment_names" not in cols:
                 conn.execute("ALTER TABLE emails ADD COLUMN attachment_names TEXT")
+            if "batch_id" not in cols:
+                conn.execute("ALTER TABLE emails ADD COLUMN batch_id TEXT")
 
     # ------------------------------------------------------------------ #
     # Settings (key/value store)
@@ -194,6 +201,7 @@ class Database:
         status: str = "draft",
         send_after: Optional[str] = None,
         attachment_names: str = "",
+        batch_id: str = "",
     ) -> int:
         created = _now()
         with self._connect() as conn:
@@ -202,8 +210,8 @@ class Database:
                 INSERT INTO emails (
                     sender_name, sender_email, to_recipients, cc_recipients,
                     bcc_recipients, reply_to, subject, body, content_type,
-                    status, created_at, send_after, attachment_names
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, created_at, send_after, attachment_names, batch_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sender_name,
@@ -219,6 +227,7 @@ class Database:
                     created,
                     send_after,
                     attachment_names,
+                    batch_id,
                 ),
             )
             return int(cur.lastrowid)
@@ -308,6 +317,113 @@ class Database:
             ).fetchall()
         return [self._row_to_email(r) for r in rows]
 
+    # -- Batch operations ----------------------------------------------- #
+
+    def log_batch_emails(
+        self,
+        recipients: list[dict[str, str]],
+        batch_id: str,
+        attachment_names: str = "[]",
+    ) -> list[int]:
+        """Insert multiple pending email records in a single transaction.
+
+        Each dict in ``recipients`` must contain keys: ``to_recipients``,
+        ``subject``, ``body``, ``content_type``, ``cc_recipients``,
+        ``bcc_recipients``, ``reply_to``, ``sender_name``, ``sender_email``.
+        Returns the list of generated email IDs.
+        """
+        if not recipients:
+            return []
+
+        send_after = _now_plus(SEND_DELAY_SECONDS)
+        created = _now()
+
+        rows_data = [
+            (
+                r["sender_name"], r["sender_email"], r["to_recipients"],
+                r.get("cc_recipients", ""), r.get("bcc_recipients", ""),
+                r.get("reply_to", ""), r.get("subject", ""), r.get("body", ""),
+                r.get("content_type", "text/plain"), "pending",
+                created, send_after, attachment_names, batch_id,
+            )
+            for r in recipients
+        ]
+
+        ids: list[int] = []
+        with self._connect() as conn:
+            for row in rows_data:
+                cur = conn.execute(
+                    """
+                    INSERT INTO emails (
+                        sender_name, sender_email, to_recipients, cc_recipients,
+                        bcc_recipients, reply_to, subject, body, content_type,
+                        status, created_at, send_after, attachment_names, batch_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    row,
+                )
+                ids.append(int(cur.lastrowid))
+        return ids
+
+    def get_batch_emails(self, batch_id: str) -> list[EmailRecord]:
+        """Return all emails belonging to a batch, ordered by ID."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM emails WHERE batch_id = ? ORDER BY id", (batch_id,)
+            ).fetchall()
+        return [self._row_to_email(r) for r in rows]
+
+    def get_batch_stats(self, batch_id: str) -> dict[str, int]:
+        """Return status counts for a batch: {total, pending, sending, sent, failed, recalled}."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) as cnt FROM emails WHERE batch_id = ? GROUP BY status",
+                (batch_id,),
+            ).fetchall()
+        stats = {
+            "total": 0, "pending": 0, "sending": 0,
+            "sent": 0, "failed": 0, "recalled": 0,
+        }
+        for r in rows:
+            status = r["status"]
+            if status in stats:
+                stats[status] = r["cnt"]
+            stats["total"] += r["cnt"]
+        return stats
+
+    def recall_batch(self, batch_id: str) -> int:
+        """Recall all ``pending`` emails in a batch. Returns count of recalled."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE emails SET status = 'recalled' WHERE batch_id = ? AND status = 'pending'",
+                (batch_id,),
+            )
+            return cur.rowcount
+
+    def list_batches(self, limit: int = 50) -> list[dict]:
+        """List recent batches with their stats, ordered by newest first."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    batch_id,
+                    MIN(created_at) as created_at,
+                    COUNT(*) as total,
+                    SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending,
+                    SUM(CASE WHEN status = 'sending' THEN 1 ELSE 0 END) as sending,
+                    SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) as sent,
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
+                    SUM(CASE WHEN status = 'recalled' THEN 1 ELSE 0 END) as recalled
+                FROM emails
+                WHERE batch_id IS NOT NULL AND batch_id != ''
+                GROUP BY batch_id
+                ORDER BY MIN(created_at) DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     @staticmethod
     def _row_to_email(row: sqlite3.Row) -> EmailRecord:
         return EmailRecord(
@@ -328,6 +444,7 @@ class Database:
             sent_at=row["sent_at"] or "",
             send_after=row["send_after"] or "",
             attachment_names=row["attachment_names"] or "",
+            batch_id=row["batch_id"] or "",
         )
 
     # ------------------------------------------------------------------ #

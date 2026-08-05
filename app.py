@@ -6,12 +6,23 @@ Run with:
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import streamlit as st
 
 from src import settings as cfg
 from src.brevo_client import is_valid_email, parse_emails
+from src.csv_processor import (
+    MAX_BULK_RECIPIENTS,
+    MAX_CSV_FILE_SIZE,
+    CSVValidationResult,
+    extract_variables,
+    generate_sample_csv,
+    parse_csv,
+    resolve_template,
+    validate_csv,
+)
 from src.database import (
     MAX_ATTACHMENT_SIZE,
     MAX_TOTAL_ATTACHMENT_SIZE,
@@ -47,6 +58,7 @@ st.markdown(
       .pill-sending {background:#dbeafe; color:#1e40af;}
       .pill-recalled{background:#f3e8ff; color:#6b21a8;}
       .pill-draft   {background:#e2e8f0; color:#475569;}
+      .pill-batch   {background:#e0f2fe; color:#0369a1; font-size:.75rem;}
     </style>
     """,
     unsafe_allow_html=True,
@@ -131,7 +143,7 @@ def _sidebar() -> str:
         st.markdown("### ✉️ Mail Client")
         page = st.radio(
             "Navigation",
-            ["Compose", "Sent Mail", "Templates", "Settings"],
+            ["Compose", "Bulk Send", "Sent Mail", "Templates", "Settings"],
             label_visibility="collapsed",
         )
 
@@ -390,6 +402,294 @@ def _do_send(db, s, to_raw, cc_raw, bcc_raw, subject, body, ctype, reply_to, upl
 
 
 # --------------------------------------------------------------------------- #
+# Bulk Send page
+# --------------------------------------------------------------------------- #
+def page_bulk(db: Database) -> None:
+    _app_header("Bulk send with CSV")
+
+    ready, missing = configuration_status(db)
+    if not ready:
+        st.warning("Configuration incomplete. Set " + ", ".join(missing) + " in **Settings** before sending.")
+        if st.button("Go to Settings"):
+            st.session_state["nav"] = "Settings"
+            st.rerun()
+        return
+
+    s = load_settings(db)
+    delay_min = SEND_DELAY_SECONDS // 60
+
+    # Step 1 — CSV Upload
+    st.subheader("1. Upload recipient CSV")
+    st.caption(
+        f"The CSV must have an **email** column. Additional columns like "
+        f"`first_name`, `company`, etc. can be used as `{{{{variable}}}}` "
+        f"placeholders in your template. Max {MAX_BULK_RECIPIENTS:,} rows, "
+        f"{_fmt_size(MAX_CSV_FILE_SIZE)} file size."
+    )
+
+    dl_col, _ = st.columns([1, 3])
+    with dl_col:
+        st.download_button(
+            "⬇ Download sample CSV",
+            data=generate_sample_csv(),
+            file_name="sample_recipients.csv",
+            mime="text/csv",
+            key="dl_sample_csv",
+        )
+
+    uploaded_csv = st.file_uploader(
+        "CSV file",
+        type=["csv"],
+        accept_multiple_files=False,
+        key="bulk_csv",
+    )
+
+    validation: CSVValidationResult | None = None
+    if uploaded_csv is not None:
+        content = uploaded_csv.getvalue()
+        if len(content) > MAX_CSV_FILE_SIZE:
+            st.error(f"File too large ({_fmt_size(len(content))}). Maximum is {_fmt_size(MAX_CSV_FILE_SIZE)}.")
+        else:
+            headers, rows = parse_csv(content)
+            validation = validate_csv(headers, rows)
+
+            if validation.errors:
+                for err in validation.errors:
+                    st.error(err)
+            else:
+                st.success(f"✅ {validation.total_valid} valid recipient(s) loaded")
+                if validation.warnings:
+                    for warn in validation.warnings:
+                        st.warning(warn)
+
+                # Preview first 10 rows
+                with st.expander(f"📋 Preview — {len(validation.headers)} columns, {validation.total_valid} rows"):
+                    preview_data = {
+                        "Row": list(range(1, min(11, validation.total_valid) + 1)),
+                    }
+                    for h in validation.headers:
+                        preview_data[h] = [
+                            validation.valid_rows[i - 1].get(h, "")
+                            for i in range(1, min(11, validation.total_valid) + 1)
+                        ]
+                    st.dataframe(preview_data, use_container_width=True, hide_index=True)
+
+                # Show available variables as badges
+                st.caption("Available variables:")
+                badges = " ".join(
+                    f'<span class="pill pill-batch">{h}</span>'
+                    for h in validation.headers
+                )
+                st.markdown(badges, unsafe_allow_html=True)
+
+    # Step 2 — Compose (only if we have valid recipients)
+    if validation is None or not validation.valid:
+        return
+
+    st.divider()
+    st.subheader("2. Compose email")
+
+    subject = st.text_input(
+        "Subject *",
+        placeholder="Hello {{first_name}}, welcome to {{company}}!",
+        key="bulk_subject",
+    )
+    body_format = st.radio("Body format", ["Plain text", "HTML"], horizontal=True, key="bulk_ctype")
+    ctype = "text/html" if body_format == "HTML" else "text/plain"
+    body = st.text_area(
+        "Message body",
+        height=240,
+        placeholder="Dear {{first_name}} {{last_name}},\n\nWelcome to {{company}}! ...",
+        key="bulk_body",
+    )
+
+    col_cc, col_bcc = st.columns(2)
+    with col_cc:
+        cc_raw = st.text_input("CC (applied to all)", placeholder="optional", key="bulk_cc")
+    with col_bcc:
+        bcc_raw = st.text_input("BCC (applied to all)", placeholder="optional", key="bulk_bcc")
+    reply_to = st.text_input("Reply-To", value=s.reply_to, placeholder="defaults to sender", key="bulk_replyto")
+
+    # Attachments
+    uploaded_files = st.file_uploader(
+        "📎 Attachments (same files sent to all recipients)",
+        accept_multiple_files=True,
+        help=(
+            f"Max {_fmt_size(MAX_ATTACHMENT_SIZE)} per file, "
+            f"{_fmt_size(MAX_TOTAL_ATTACHMENT_SIZE)} total."
+        ),
+        key="bulk_attachments",
+    )
+
+    # --- Variable warnings ---
+    if subject or body:
+        used_vars = set(extract_variables(subject)) | set(extract_variables(body))
+        csv_vars = {h for h in validation.headers if h.lower() != "email"}
+        unknown = used_vars - csv_vars
+        if unknown:
+            badge_html = " ".join(
+                f'<span class="pill pill-failed">{v}</span>' for v in sorted(unknown)
+            )
+            st.warning(
+                f"Variables in template not found in CSV columns: {badge_html}. "
+                f"These will appear as-is in the sent emails.",
+            )
+        unused = csv_vars - used_vars - {"email"}
+        if unused:
+            badge_html = " ".join(
+                f'<span class="pill pill-batch">{v}</span>' for v in sorted(unused)
+            )
+            st.info(f"CSV columns not used in template: {badge_html}")
+
+    # --- Live preview ---
+    if validation.valid_rows and (subject or body):
+        st.divider()
+        st.subheader("3. Preview")
+        row = validation.valid_rows[0]
+        preview_subject = resolve_template(subject, row)
+        preview_body = resolve_template(body, row)
+
+        with st.container(border=True):
+            st.caption(
+                f"Showing first recipient: **{row.get(_find_email_col(validation.headers), '')}**"
+            )
+            preview_col1, preview_col2 = st.columns(2)
+            with preview_col1:
+                st.markdown(f"**From:** {s.sender_name} &lt;{s.sender_email}&gt;")
+                st.markdown(f"**To:** {row.get(_find_email_col(validation.headers), '')}")
+                st.markdown(f"**Subject:** {preview_subject or '(no subject)'}")
+            with preview_col2:
+                if cc_raw.strip():
+                    st.markdown(f"**CC:** {cc_raw.strip()}")
+                if bcc_raw.strip():
+                    st.markdown(f"**BCC:** {bcc_raw.strip()}")
+                if reply_to.strip():
+                    st.markdown(f"**Reply-To:** {reply_to.strip()}")
+
+            st.markdown("---")
+            if ctype == "text/html":
+                st.components.v1.html(preview_body, height=240, scrolling=True)
+            else:
+                st.markdown(preview_body)
+
+    # Step 4 — Confirm & Send
+    st.divider()
+    st.subheader("4. Send")
+
+    st.info(
+        f"You are about to send **{validation.total_valid} email(s)**. "
+        f"Each will have a **{delay_min}-minute** recall window."
+    )
+
+    if st.button("📨 Send Bulk", type="primary", use_container_width=True, disabled=not ready):
+        if not subject.strip():
+            st.error("Subject cannot be empty.")
+        elif not body.strip():
+            st.error("Body cannot be empty.")
+        else:
+            batch_id = _do_bulk_send(
+                db, s, validation, subject, body, ctype,
+                cc_raw, bcc_raw, reply_to, uploaded_files,
+            )
+            if batch_id is not None:
+                st.session_state["_last_batch_id"] = batch_id
+                st.session_state["nav"] = "Sent Mail"
+                st.rerun()
+
+
+def _find_email_col(headers: list[str]) -> str:
+    for h in headers:
+        if h.lower() == "email":
+            return h
+    return "email"
+
+
+def _do_bulk_send(
+    db: Database,
+    s,
+    validation: CSVValidationResult,
+    subject: str,
+    body: str,
+    ctype: str,
+    cc_raw: str,
+    bcc_raw: str,
+    reply_to: str,
+    uploaded_files: list | None,
+) -> str | None:
+    """Validate and bulk-insert all recipients as pending emails.
+
+    Returns the batch_id on success, None on validation failure.
+    """
+    cc_emails = parse_emails(cc_raw)
+    bcc_emails = parse_emails(bcc_raw)
+    for label, lst in (("CC", cc_emails), ("BCC", bcc_emails)):
+        bad = [e for e in lst if not is_valid_email(e)]
+        if bad:
+            st.error(f"Invalid {label} address(es): {', '.join(bad)}")
+            return None
+
+    # Validate & collect attachments
+    files: list[dict] = []
+    total_size = 0
+    if uploaded_files:
+        for f in uploaded_files:
+            data = f.getvalue()
+            size = len(data)
+            if size == 0:
+                continue
+            if size > MAX_ATTACHMENT_SIZE:
+                st.error(f"File '{f.name}' is too large (max {_fmt_size(MAX_ATTACHMENT_SIZE)}).")
+                return None
+            total_size += size
+            files.append({
+                "name": f.name,
+                "type": f.type or "application/octet-stream",
+                "size": size,
+                "data": data,
+            })
+        if total_size > MAX_TOTAL_ATTACHMENT_SIZE:
+            st.error(f"Total attachment size exceeds {_fmt_size(MAX_TOTAL_ATTACHMENT_SIZE)}.")
+            return None
+
+    attachment_meta = json.dumps([{"name": fl["name"], "size": fl["size"]} for fl in files]) if files else "[]"
+
+    batch_id = uuid.uuid4().hex[:12]
+
+    email_col = _find_email_col(validation.headers)
+    recipients: list[dict[str, str]] = []
+    for row in validation.valid_rows:
+        recipient_email = row.get(email_col, "").strip()
+        resolved_subject = resolve_template(subject, row)
+        resolved_body = resolve_template(body, row)
+
+        recipients.append({
+            "sender_name": s.sender_name,
+            "sender_email": s.sender_email,
+            "to_recipients": recipient_email,
+            "cc_recipients": cc_raw.strip(),
+            "bcc_recipients": bcc_raw.strip(),
+            "reply_to": reply_to.strip(),
+            "subject": resolved_subject,
+            "body": resolved_body,
+            "content_type": ctype,
+        })
+
+    email_ids = db.log_batch_emails(recipients, batch_id, attachment_meta)
+
+    for eid in email_ids:
+        for fl in files:
+            db.add_attachment(eid, fl["name"], fl["type"], fl["size"], fl["data"])
+
+    delay_min = SEND_DELAY_SECONDS // 60
+    st.toast(
+        f"{len(email_ids)} email(s) queued — sending in {delay_min} min. "
+        f"Recall available for each individually.",
+        icon="📨",
+    )
+    return batch_id
+
+
+# --------------------------------------------------------------------------- #
 # Sent Mail page
 # --------------------------------------------------------------------------- #
 def page_sent(db: Database) -> None:
@@ -397,8 +697,13 @@ def page_sent(db: Database) -> None:
 
     all_emails = db.list_emails()
     if not all_emails:
-        st.info("No emails yet. Head to **Compose** to send your first message.")
+        st.info("No emails yet. Head to **Compose** or **Bulk Send** to send your first message.")
         return
+
+    # --- Batches section ---
+    batches = db.list_batches()
+    if batches:
+        _batch_section(db, batches)
 
     # --- Pending section (auto-refreshing) ---
     _pending_fragment()
@@ -411,6 +716,71 @@ def page_sent(db: Database) -> None:
     st.caption(f"{len(other_emails)} record(s) (most recent first).")
     for mail in other_emails:
         _render_email_card(db, mail)
+
+
+def _batch_section(db: Database, batches: list[dict]) -> None:
+    """Show batch summaries with recall-all and navigation."""
+    st.subheader("📦 Batches")
+
+    for b in batches:
+        batch_id = b["batch_id"]
+        total = b["total"]
+        sent = b["sent"]
+        failed = b["failed"]
+        pending = b["pending"]
+        recalled = b["recalled"]
+
+        with st.container(border=True):
+            cols = st.columns([3, 1, 1, 1])
+            with cols[0]:
+                parts = [f"Batch #{batch_id}"]
+
+                # Live pending status for the most recent batch
+                if st.session_state.get("_last_batch_id") == batch_id and pending > 0:
+                    st.caption(f"⏳ {pending} pending (recall available)")
+
+                st.markdown(f"**Batch #{batch_id}** — {total} email(s)")
+            with cols[1]:
+                st.metric("Sent", sent)
+            with cols[2]:
+                st.metric("Failed", failed, delta=None, delta_color="off")
+            with cols[3]:
+                st.metric("Pending", pending)
+
+            if recalled:
+                st.caption(f"Recalled: {recalled}")
+
+            if pending > 0:
+                bcol1, bcol2 = st.columns(2)
+                if bcol1.button(f"↩️ Recall all pending", key=f"recall_batch_{batch_id}", use_container_width=True):
+                    count = db.recall_batch(batch_id)
+                    if count:
+                        st.toast(f"{count} email(s) recalled — they will not be sent.", icon="↩️")
+                    else:
+                        st.toast("No pending emails left in this batch.", icon="ℹ️")
+                    st.rerun()
+                if bcol2.button(f"🔍 View batch", key=f"view_batch_{batch_id}", use_container_width=True):
+                    st.session_state["_view_batch"] = batch_id
+                    st.rerun()
+
+        # Show individual batch emails if viewing
+        if st.session_state.get("_view_batch") == batch_id:
+            st.markdown("---")
+            batch_emails = db.get_batch_emails(batch_id)
+            for mail in batch_emails:
+                _render_email_card(db, mail)
+            if st.button("✕ Close batch view", key=f"close_batch_{batch_id}"):
+                st.session_state.pop("_view_batch", None)
+                st.rerun()
+
+    # Clear _last_batch_id once the batch has no more pending
+    last_bid = st.session_state.get("_last_batch_id")
+    if last_bid:
+        stats = db.get_batch_stats(last_bid)
+        if stats.get("pending", 0) == 0:
+            st.session_state.pop("_last_batch_id", None)
+
+    st.divider()
 
 
 @st.fragment(run_every=timedelta(seconds=5))
@@ -426,7 +796,8 @@ def _pending_fragment() -> None:
         with st.container(border=True):
             col_info, col_time, col_btn = st.columns([4, 2, 1])
             with col_info:
-                st.markdown(f"**{email.subject or '(no subject)'}** → {email.to_recipients}")
+                badge = f'<span class="pill pill-batch">#{email.batch_id}</span> ' if email.batch_id else ""
+                st.markdown(f"{badge}**{email.subject or '(no subject)'}** → {email.to_recipients}", unsafe_allow_html=True)
                 st.caption(f"Created {email.created_at}")
             with col_time:
                 st.markdown(f"Sends in")
@@ -448,6 +819,8 @@ def _render_email_card(db: Database, mail) -> None:
         f"{_status_pill(mail.status)}  #{mail.id} — {title}  ·  {mail.to_recipients}",
         expanded=False,
     ):
+        if mail.batch_id:
+            st.caption(f"Batch: #{mail.batch_id}")
         meta1, meta2 = st.columns(2)
         meta1.markdown(f"**From:** {mail.sender_name} &lt;{mail.sender_email}&gt;")
         meta2.markdown(f"**Status:** {_status_pill(mail.status)}")
@@ -636,6 +1009,8 @@ def main() -> None:
 
     if page == "Compose":
         page_compose(db)
+    elif page == "Bulk Send":
+        page_bulk(db)
     elif page == "Sent Mail":
         page_sent(db)
     elif page == "Templates":
